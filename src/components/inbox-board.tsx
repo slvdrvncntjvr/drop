@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { usePolling } from "./use-polling";
+import { useCallback, useMemo, useState } from "react";
 import { formatDateTime, formatBytes, timeUntil } from "@/lib/utils";
 
 type InboxData = {
@@ -52,44 +53,24 @@ export function InboxBoard({ initialData }: { initialData: InboxData }) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [message, setMessage] = useState<string | null>(null);
 
-  async function refresh() {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     const params = new URLSearchParams();
     params.set("filter", filter);
     if (search) params.set("search", search);
-    const response = await fetch(`/api/inbox?${params.toString()}`);
+    const response = await fetch(`/api/inbox?${params.toString()}`, { signal });
     if (response.ok) {
       const payload = (await response.json()) as InboxData;
       setData(payload);
     }
-  }
-
-  useEffect(() => {
-    refresh().catch(() => undefined);
-    const interval = window.setInterval(() => refresh().catch(() => undefined), 7000);
-    return () => window.clearInterval(interval);
   }, [filter, search]);
+
+  usePolling(refresh, 7000);
 
   const items = useMemo(() => {
     const bridgeItems = data.bridgeItems.map((item) => ({ kind: "bridge" as const, ...item }));
     const dropFiles = data.dropFiles.map((item) => ({ kind: "file" as const, ...item }));
-    return [...bridgeItems, ...dropFiles].filter((item) => {
-      const haystack = `${"title" in item ? item.title : item.originalName} ${"content" in item ? item.content : item.publicUrl}`.toLowerCase();
-      const matchesSearch = !search || haystack.includes(search.toLowerCase());
-
-      if (filter === "all") return matchesSearch;
-      if (filter === "pinned") return matchesSearch && item.kind === "bridge" && item.isPinned;
-      if (filter === "code") return matchesSearch && item.kind === "bridge" && item.type === "code";
-      if (filter === "text") return matchesSearch && item.kind === "bridge" && item.type === "text";
-      if (filter === "links") return matchesSearch && item.kind === "bridge" && item.type === "link";
-      if (filter === "images") return matchesSearch && (item.kind === "bridge" ? item.type === "image" : item.mimeType.startsWith("image/"));
-      if (filter === "files") return matchesSearch && item.kind === "file";
-      if (filter === "expiring-soon") {
-        return matchesSearch && item.kind === "file" && new Date(item.expiresAt).getTime() - Date.now() < 6 * 60 * 60 * 1000;
-      }
-
-      return matchesSearch;
-    });
-  }, [data, filter, search]);
+    return [...bridgeItems, ...dropFiles].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, [data]);
 
   async function bulkDelete() {
     const bridgeIds = data.bridgeItems.filter((item) => selectedIds.includes(item.id)).map((item) => item.id);

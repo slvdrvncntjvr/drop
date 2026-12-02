@@ -1,130 +1,38 @@
-import { NextResponse } from "next/server";
-import { getAuthSession } from "@/auth";
-import { prisma } from "@/lib/db";
-import { storeFile } from "@/lib/storage";
-import { bridgeSearchSchema, bridgeItemInputSchema } from "@/lib/validation";
-import { Prisma } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { addAssets, newAsset } from "@/lib/board";
+import { getBridgeBoardData } from "@/lib/dashboard-data";
+import { problem, readForm, requireOwner, uploadLimit } from "@/lib/http";
+import { bridgeItemInputSchema, fileMimeAllowList } from "@/lib/validation";
 
 export async function GET(request: Request) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const url = new URL(request.url);
-  const parsed = bridgeSearchSchema.safeParse({
-    q: url.searchParams.get("q") ?? undefined,
-    type: url.searchParams.get("type") ?? undefined,
-    pinned: url.searchParams.get("pinned") ?? undefined,
-    favorite: url.searchParams.get("favorite") ?? undefined,
-  });
-
-  const filters = parsed.success ? parsed.data : { q: undefined, type: "all", pinned: undefined, favorite: undefined };
-  const itemType = parsed.success && parsed.data.type !== "all" ? (parsed.data.type as "text" | "code" | "link" | "image") : undefined;
-
-  const where: Prisma.BridgeItemWhereInput = {
-    userId: session.user.id,
-    ...(filters.pinned ? { isPinned: true } : {}),
-    ...(filters.favorite ? { isFavorite: true } : {}),
-    ...(itemType ? { type: itemType } : {}),
-    ...(filters.q
-      ? {
-          OR: [
-            { title: { contains: filters.q, mode: "insensitive" } },
-            { content: { contains: filters.q, mode: "insensitive" } },
-            { tags: { hasSome: [filters.q] } },
-          ],
-        }
-      : {}),
-  };
-
-  const items = await prisma.bridgeItem.findMany({
-    where,
-    orderBy: [{ isPinned: "desc" }, { createdAt: "desc" }],
-    include: { note: true },
-    take: 100,
-  });
-
-  return NextResponse.json(
-    items.map((item) => ({
-      id: item.id,
-      type: item.type,
-      title: item.title,
-      content: item.content,
-      tags: item.tags,
-      isPinned: item.isPinned,
-      isFavorite: item.isFavorite,
-      sourceDevice: item.sourceDevice,
-      createdAt: item.createdAt.toISOString(),
-      updatedAt: item.updatedAt.toISOString(),
-      noteId: item.note?.id ?? null,
-    })),
-  );
+  const denied = await requireOwner(request);
+  if (denied) return denied;
+  return Response.json(await getBridgeBoardData(new URL(request.url).searchParams));
 }
 
 export async function POST(request: Request) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const denied = await requireOwner(request);
+  if (denied) return denied;
+  const form = await readForm(request, Math.min(uploadLimit, 25 * 1024 * 1024) + 64 * 1024);
+  if (form instanceof Response) return form;
+  const upload = form.get("file");
+  const file = upload instanceof File && upload.size > 0 ? upload : null;
+  if (file && (!fileMimeAllowList.has(file.type) || !file.type.startsWith("image/") || file.size > Math.min(uploadLimit, 25 * 1024 * 1024))) {
+    return problem("Choose a JPEG, PNG, WebP or GIF within the upload limit.");
   }
-
-  const formData = await request.formData();
-  const rawType = String(formData.get("type") ?? "text");
-  const rawTitle = String(formData.get("title") ?? "");
-  const rawContent = String(formData.get("content") ?? "");
-  const rawTags = String(formData.get("tags") ?? "");
-  const rawPinned = String(formData.get("isPinned") ?? "false");
-  const rawFavorite = String(formData.get("isFavorite") ?? "false");
-  const sourceDevice = String(formData.get("sourceDevice") ?? "Unknown device");
-  const file = formData.get("file");
-
-  let content = rawContent;
-  let title = rawTitle;
-  let type = rawType;
-
-  if (file instanceof File && file.size > 0) {
-    const stored = await storeFile(file, "bridge");
-    content = stored.publicUrl;
-    type = "image";
-    if (!title.trim()) {
-      title = file.name;
-    }
-  }
-
-  const parsed = bridgeItemInputSchema.safeParse({
-    type,
-    title,
-    content,
-    tags: rawTags.split(",").map((entry) => entry.trim()).filter(Boolean),
-    isPinned: rawPinned === "true",
-    isFavorite: rawFavorite === "true",
-    sourceDevice,
+  const asset = file ? newAsset(file) : undefined;
+  const content = asset ? `/api/files/${asset.id}` : String(form.get("content") || "");
+  const data = bridgeItemInputSchema.safeParse({
+    type: file ? "image" : form.get("type") || "text",
+    title: form.get("title") || file?.name || content.trim().slice(0, 80),
+    content, sourceDevice: form.get("sourceDevice") || "Unknown device",
+    tags: String(form.get("tags") || "").split(",").map((tag) => tag.trim()).filter(Boolean),
+    isPinned: form.get("isPinned") === "true", isFavorite: form.get("isFavorite") === "true",
   });
-
-  if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.issues[0]?.message ?? "Invalid bridge item" }, { status: 400 });
-  }
-
-  const item = await prisma.bridgeItem.create({
-    data: {
-      ...parsed.data,
-      userId: session.user.id,
-    },
-  });
-
-  return NextResponse.json({
-    item: {
-      id: item.id,
-      type: item.type,
-      title: item.title,
-      content: item.content,
-      tags: item.tags,
-      isPinned: item.isPinned,
-      isFavorite: item.isFavorite,
-      sourceDevice: item.sourceDevice,
-      createdAt: item.createdAt.toISOString(),
-      updatedAt: item.updatedAt.toISOString(),
-      noteId: null,
-    },
-  });
+  if (!data.success) return problem(data.error.issues[0].message);
+  if (!asset && ["link", "image"].includes(data.data.type) && !/^https?:\/\//i.test(data.data.content)) return problem("Use an HTTP or HTTPS URL.");
+  const now = new Date().toISOString();
+  const item = { ...data.data, id: randomUUID(), createdAt: now, updatedAt: now, noteId: null, asset };
+  await addAssets(asset && file ? [{ asset, file }] : [], (board) => board.clips.unshift(item));
+  return Response.json({ item });
 }

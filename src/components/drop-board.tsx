@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { usePolling } from "./use-polling";
+import { useCallback, useState, useTransition } from "react";
 import { formatBytes, formatDateTime, timeUntil } from "@/lib/utils";
 
 type DropFile = {
@@ -26,19 +27,15 @@ export function DropBoard({ initialFiles }: { initialFiles: DropFile[] }) {
   const [form, setForm] = useState({ uploadedByDevice: "Phone", expiresInHours: 24, oneTime: false });
   const [selectedFiles, setSelectedFiles] = useState<FileList | null>(null);
 
-  async function refresh() {
-    const response = await fetch("/api/drop");
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const response = await fetch("/api/drop", { signal });
     if (response.ok) {
       const payload = (await response.json()) as DropFile[];
       setFiles(payload);
     }
-  }
-
-  useEffect(() => {
-    refresh().catch(() => undefined);
-    const interval = window.setInterval(() => refresh().catch(() => undefined), 8000);
-    return () => window.clearInterval(interval);
   }, []);
+
+  usePolling(refresh, 8000);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -59,15 +56,15 @@ export function DropBoard({ initialFiles }: { initialFiles: DropFile[] }) {
       formData.set("oneTime", String(form.oneTime));
 
       const response = await fetch("/api/drop", { method: "POST", body: formData });
-      const payload = await response.json();
+      const payload = await response.json().catch(() => ({ error: "Upload failed. Check the file size and try again." }));
 
       if (!response.ok) {
         setMessage(payload.error ?? "Upload failed.");
         return;
       }
 
-      setFiles((current) => [payload.item, ...current]);
-      setMessage("File uploaded and share link created.");
+      setFiles((current) => [...payload.items, ...current]);
+      setMessage(`${payload.items.length} file(s) ready on your other devices.`);
       setSelectedFiles(null);
       await refresh();
     });
@@ -164,9 +161,9 @@ export function DropBoard({ initialFiles }: { initialFiles: DropFile[] }) {
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h2 className="text-xl font-semibold text-white">File drop inbox</h2>
-            <p className="text-sm text-slate-300/70">Files, metadata, and public share links with expiry.</p>
+            <p className="text-sm text-slate-300/70">Open these files on any signed-in device. Copied links require your password.</p>
           </div>
-          <button id="copy-mode-trigger" className="button-secondary px-3 py-2 text-sm" type="button" onClick={() => void navigator.clipboard.writeText("Quick copy mode active")}>c Quick copy</button>
+          <button id="copy-mode-trigger" className="button-secondary px-3 py-2 text-sm" type="button" disabled={!files.some((file) => file.shareLink)} onClick={() => { const link = files.find((file) => file.shareLink)?.shareLink; if (link) void copyLink(link.token); }}>Copy latest link</button>
         </div>
 
         <div className="mt-5 grid gap-3">
@@ -194,7 +191,7 @@ export function DropBoard({ initialFiles }: { initialFiles: DropFile[] }) {
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
                 <a className="button-secondary px-3 py-2 text-sm" href={file.publicUrl} target="_blank" rel="noreferrer">
-                  Open file
+                  Download
                 </a>
                 <button className="button-secondary px-3 py-2 text-sm" type="button" onClick={() => copyLink(file.shareLink?.token ?? "")} disabled={!file.shareLink}>
                   Copy share link

@@ -1,46 +1,16 @@
-import { NextResponse } from "next/server";
-import { getAuthSession } from "@/auth";
-import { prisma } from "@/lib/db";
-import { noteFromBridgeSchema } from "@/lib/validation";
+import { randomUUID } from "node:crypto";
+import { changeBoard } from "@/lib/board";
+import { requireOwner, problem } from "@/lib/http";
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
+  const denied = await requireOwner(request);
+  if (denied) return denied;
   const { id } = await params;
-  const bridgeItem = await prisma.bridgeItem.findFirst({
-    where: { id, userId: session.user.id },
+  return changeBoard((board) => {
+    const clip = board.clips.find((row) => row.id === id);
+    if (!clip) return problem("Item not found.", 404);
+    clip.noteId ??= randomUUID();
+    clip.note = { id: clip.noteId, title: clip.title, content: clip.content, tags: clip.tags, sourceDevice: clip.sourceDevice };
+    return Response.json({ savedNote: clip.note });
   });
-
-  if (!bridgeItem) {
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
-  }
-
-  const parsed = noteFromBridgeSchema.safeParse({ title: bridgeItem.title, content: bridgeItem.content });
-  if (!parsed.success) {
-    return NextResponse.json({ error: "Invalid note" }, { status: 400 });
-  }
-
-  const savedNote = await prisma.savedNote.upsert({
-    where: { bridgeItemId: id },
-    update: {
-      title: parsed.data.title,
-      content: parsed.data.content,
-      tags: bridgeItem.tags,
-      sourceDevice: bridgeItem.sourceDevice,
-      userId: session.user.id,
-    },
-    create: {
-      bridgeItemId: id,
-      title: parsed.data.title,
-      content: parsed.data.content,
-      tags: bridgeItem.tags,
-      sourceDevice: bridgeItem.sourceDevice,
-      userId: session.user.id,
-    },
-  });
-
-  return NextResponse.json({ savedNote });
 }

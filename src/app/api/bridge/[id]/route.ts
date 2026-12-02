@@ -1,41 +1,36 @@
-import { NextResponse } from "next/server";
-import { getAuthSession } from "@/auth";
-import { prisma } from "@/lib/db";
+import { changeBoard, collectGarbage } from "@/lib/board";
+import { requireOwner, problem } from "@/lib/http";
 import { bridgeItemPatchSchema } from "@/lib/validation";
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+type Context = { params: Promise<{ id: string }> };
 
+export async function PATCH(request: Request, { params }: Context) {
+  const denied = await requireOwner(request);
+  if (denied) return denied;
   const { id } = await params;
-  const body = await request.json();
-  const parsed = bridgeItemPatchSchema.safeParse(body);
-
-  if (!parsed.success) {
-    return NextResponse.json({ error: parsed.error.issues[0]?.message ?? "Invalid update" }, { status: 400 });
-  }
-
-  const item = await prisma.bridgeItem.update({
-    where: { id, userId: session.user.id },
-    data: parsed.data,
+  const parsed = bridgeItemPatchSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return problem("Invalid update.");
+  return changeBoard((board) => {
+    const item = board.clips.find((row) => row.id === id);
+    if (!item) return problem("Item not found.", 404);
+    if (parsed.data.content && ["link", "image"].includes(item.type) && !/^https?:\/\//i.test(parsed.data.content)) return problem("Use an HTTP or HTTPS URL.");
+    Object.assign(item, parsed.data, { updatedAt: new Date().toISOString() });
+    return Response.json({ item });
   });
-
-  return NextResponse.json({ item });
 }
 
-export async function DELETE(_: Request, { params }: { params: Promise<{ id: string }> }) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
+export async function DELETE(request: Request, { params }: Context) {
+  const denied = await requireOwner(request);
+  if (denied) return denied;
   const { id } = await params;
-
-  await prisma.bridgeItem.delete({
-    where: { id, userId: session.user.id },
+  const item = await changeBoard((board) => {
+    const index = board.clips.findIndex((row) => row.id === id);
+    if (index < 0) return null;
+    const [clip] = board.clips.splice(index, 1);
+    if (clip.asset) board.garbage[clip.asset.id] = 0;
+    return clip;
   });
-
-  return NextResponse.json({ ok: true });
+  if (!item) return problem("Item not found.", 404);
+  if (item.asset) await collectGarbage([item.asset.id]);
+  return Response.json({ ok: true });
 }

@@ -1,30 +1,18 @@
-import { z } from "zod";
+import { createHash, timingSafeEqual } from "node:crypto";
 
-const runtimeEnvSchema = z.object({
-  DATABASE_URL: z.string().min(1),
-  NEXTAUTH_SECRET: z.string().min(1),
-  NEXTAUTH_URL: z.string().url().optional(),
-  OWNER_EMAIL: z.string().email(),
-  OWNER_PASSWORD: z.string().min(8),
-  STORAGE_DRIVER: z.enum(["s3", "local", "db"]).optional(),
-  S3_ENDPOINT: z.string().url().optional(),
-  S3_REGION: z.string().optional(),
-  S3_BUCKET: z.string().optional(),
-  S3_ACCESS_KEY_ID: z.string().optional(),
-  S3_SECRET_ACCESS_KEY: z.string().optional(),
-  S3_PUBLIC_BASE_URL: z.string().url().optional(),
-  CRON_SECRET: z.string().min(16).optional(),
-});
-
-export function getRuntimeEnv() {
-  const parsed = runtimeEnvSchema.safeParse(process.env);
-
-  if (!parsed.success) {
-    const messages = parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
-    throw new Error(`Invalid environment configuration:\n${messages.join("\n")}`);
-  }
-
-  return parsed.data;
+export function secretsMatch(supplied: string, expected: string) {
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  return timingSafeEqual(digest(supplied), digest(expected));
 }
 
-export type RuntimeEnv = ReturnType<typeof getRuntimeEnv>;
+export function getCredentials() {
+  const password = process.env.OWNER_PASSWORD;
+  const secret = process.env.NEXTAUTH_SECRET;
+  if (!password || password.length < 8 || password === "replace-with-a-strong-password") {
+    throw new Error("Set OWNER_PASSWORD to a private password of at least 8 characters.");
+  }
+  if (!secret || secret.length < 32 || secret.startsWith("replace-with-") || secret === "drop-board-dev-secret-change-me") {
+    throw new Error("Set NEXTAUTH_SECRET to a random secret of at least 32 characters.");
+  }
+  return { password, secret };
+}

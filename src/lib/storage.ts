@@ -1,141 +1,91 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { DeleteObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { prisma } from "@/lib/db";
-import { getRuntimeEnv } from "@/lib/env";
+import { createReadStream } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
+import { del, get, put, BlobPreconditionFailedError } from "@vercel/blob";
 
-const LOCAL_UPLOAD_ROOT = join(process.cwd(), "public", "uploads");
+const directory = resolve(/* turbopackIgnore: true */ process.env.DROP_DATA_DIR || ".drop-board");
+const fromPublic = relative(resolve("public"), directory);
+if (!isAbsolute(fromPublic) && fromPublic !== ".." && !fromPublic.startsWith(".." + sep)) {
+  throw new Error("DROP_DATA_DIR must be outside public/.");
+}
+const indexKey = "board.json";
+const prefix = "drop-board/v1/";
 
-function createS3Client() {
-  const env = getRuntimeEnv();
-
-  if (!env.S3_BUCKET || !env.S3_ACCESS_KEY_ID || !env.S3_SECRET_ACCESS_KEY) {
-    throw new Error("S3 storage is not configured");
-  }
-
-  return new S3Client({
-    region: env.S3_REGION ?? "us-east-1",
-    endpoint: env.S3_ENDPOINT,
-    credentials: {
-      accessKeyId: env.S3_ACCESS_KEY_ID,
-      secretAccessKey: env.S3_SECRET_ACCESS_KEY,
-    },
-    forcePathStyle: Boolean(env.S3_ENDPOINT),
-  });
+export function storageMode() {
+  return process.env.VERCEL === "1" ? "vercel-blob" : "local";
 }
 
-function getStorageMode() {
-  const env = process.env;
-  const configuredDriver = env.STORAGE_DRIVER;
-  if (configuredDriver) return configuredDriver;
-  if (env.S3_BUCKET && env.S3_ACCESS_KEY_ID && env.S3_SECRET_ACCESS_KEY) return "s3";
-  return process.env.NODE_ENV === "production" ? "db" : "local";
+export function isIndexConflict(error: unknown) {
+  return error instanceof BlobPreconditionFailedError || (
+    error instanceof Error && /already exists/i.test(error.message)
+  );
 }
 
-export type StoredAsset = {
-  storageKey: string;
-  publicUrl: string;
-  sizeBytes: number;
-  mimeType: string;
-  originalName: string;
-};
-
-export async function storeFile(file: File, folder: string): Promise<StoredAsset> {
-  const mode = getStorageMode();
-  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "-");
-  const storageKey = `${folder}/${randomUUID()}-${safeName}`;
-  const mimeType = file.type || "application/octet-stream";
-  const fileBuffer = Buffer.from(await file.arrayBuffer());
-
-  if (mode === "s3") {
-    const env = getRuntimeEnv();
-    const client = createS3Client();
-    const body = Buffer.from(await file.arrayBuffer());
-
-    await client.send(
-      new PutObjectCommand({
-        Bucket: env.S3_BUCKET,
-        Key: storageKey,
-        Body: body,
-        ContentType: mimeType,
-      }),
-    );
-
-    return {
-      storageKey,
-      publicUrl: env.S3_PUBLIC_BASE_URL
-        ? new URL(storageKey, `${env.S3_PUBLIC_BASE_URL.replace(/\/$/, "")}/`).toString()
-        : `${storageKey}`,
-      sizeBytes: file.size,
-      mimeType,
-      originalName: file.name,
-    };
+export async function readIndex() {
+  try {
+    if (storageMode() === "vercel-blob") {
+      const data = await get(prefix + indexKey, { access: "private", useCache: false });
+      if (!data) return null;
+      if (data.statusCode !== 200) throw new Error("Could not read the current board.");
+      return { json: await new Response(data.stream).text(), etag: data.blob.etag };
+    }
+    return { json: await readFile(join(directory, indexKey), "utf8"), etag: undefined };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
+}
 
-  if (mode === "db") {
-    await prisma.storedObject.upsert({
-      where: { storageKey },
-      update: {
-        bytes: fileBuffer,
-        mimeType,
-        originalName: file.name,
-        sizeBytes: file.size,
-      },
-      create: {
-        storageKey,
-        bytes: fileBuffer,
-        mimeType,
-        originalName: file.name,
-        sizeBytes: file.size,
-      },
+export async function writeIndex(json: string, etag?: string) {
+  if (storageMode() === "vercel-blob") {
+    await put(prefix + indexKey, json, {
+      access: "private", addRandomSuffix: false, allowOverwrite: Boolean(etag),
+      ifMatch: etag, contentType: "application/json",
     });
-
-    return {
-      storageKey,
-      publicUrl: `/api/files/${storageKey}`,
-      sizeBytes: file.size,
-      mimeType,
-      originalName: file.name,
-    };
-  }
-
-  const filePath = join(LOCAL_UPLOAD_ROOT, storageKey);
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, fileBuffer);
-
-  return {
-    storageKey,
-    publicUrl: `/uploads/${storageKey}`,
-    sizeBytes: file.size,
-    mimeType,
-    originalName: file.name,
-  };
-}
-
-export async function deleteStoredFile(storageKey: string) {
-  const mode = getStorageMode();
-
-  if (mode === "s3") {
-    const env = getRuntimeEnv();
-    const client = createS3Client();
-    await client.send(
-      new DeleteObjectCommand({
-        Bucket: env.S3_BUCKET,
-        Key: storageKey,
-      }),
-    );
     return;
   }
-
-  if (mode === "db") {
-    await prisma.storedObject.deleteMany({ where: { storageKey } });
-    return;
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const temporary = join(directory, `index-${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, json, { mode: 0o600, flag: "wx" });
+    await rename(temporary, join(directory, indexKey));
+  } finally {
+    await rm(temporary, { force: true });
   }
-
-  await unlink(join(LOCAL_UPLOAD_ROOT, storageKey)).catch(() => undefined);
 }
 
-export function buildShareToken() {
-  return randomUUID().replace(/-/g, "").slice(0, 16);
+function blobKey(id: string) {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error("Invalid asset ID");
+  return `blob-${id}`;
+}
+
+export async function writeBlob(id: string, file: File) {
+  const key = blobKey(id);
+  if (storageMode() === "vercel-blob") {
+    await put(prefix + key, file, { access: "private", addRandomSuffix: false, contentType: "application/octet-stream" });
+  } else {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await writeFile(join(directory, key), Buffer.from(await file.arrayBuffer()), { flag: "wx", mode: 0o600 });
+  }
+}
+
+export async function readBlob(id: string) {
+  const key = blobKey(id);
+  if (storageMode() === "vercel-blob") {
+    const data = await get(prefix + key, { access: "private" });
+    if (!data || data.statusCode !== 200) throw new Error("Missing file body");
+    return data.stream;
+  }
+  return Readable.toWeb(createReadStream(join(directory, key))) as ReadableStream<Uint8Array>;
+}
+
+export async function deleteBlob(id: string) {
+  const key = blobKey(id);
+  if (storageMode() === "vercel-blob") {
+    await del(prefix + key);
+  } else {
+    await rm(join(directory, key), { force: true });
+  }
 }

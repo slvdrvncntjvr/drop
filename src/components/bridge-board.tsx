@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { usePolling } from "./use-polling";
+import { useCallback, useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { formatDateTime } from "@/lib/utils";
 
@@ -38,25 +39,18 @@ export function BridgeBoard({ initialItems }: { initialItems: BridgeItem[] }) {
   });
   const [imageFile, setImageFile] = useState<File | null>(null);
 
-  async function refresh() {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (query) params.set("q", query);
     if (selectedType !== "all") params.set("type", selectedType);
-    const response = await fetch(`/api/bridge?${params.toString()}`);
+    const response = await fetch(`/api/bridge?${params.toString()}`, { signal });
     if (response.ok) {
       const payload = (await response.json()) as BridgeItem[];
       setItems(payload);
     }
-  }
-
-  useEffect(() => {
-    refresh().catch(() => undefined);
-    const interval = window.setInterval(() => {
-      refresh().catch(() => undefined);
-    }, 5000);
-
-    return () => window.clearInterval(interval);
   }, [query, selectedType]);
+
+  usePolling(refresh, 5000);
 
   const filteredCount = useMemo(() => items.length, [items]);
 
@@ -81,7 +75,7 @@ export function BridgeBoard({ initialItems }: { initialItems: BridgeItem[] }) {
         body: formData,
       });
 
-      const payload = await response.json();
+      const payload = await response.json().catch(() => ({ error: "Upload failed. Check the file size and try again." }));
       if (!response.ok) {
         setMessage(payload.error ?? "Failed to create item.");
         return;
@@ -177,12 +171,12 @@ export function BridgeBoard({ initialItems }: { initialItems: BridgeItem[] }) {
             </select>
           </div>
           <label className="grid gap-2 text-sm text-slate-200/80">
-            Title
-            <input className="field" value={form.title} onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))} required />
+            Title (optional)
+            <input className="field" value={form.title} onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))} />
           </label>
           <label className="grid gap-2 text-sm text-slate-200/80">
             Content
-            <textarea className="field min-h-36 resize-y" value={form.content} onChange={(event) => setForm((current) => ({ ...current, content: event.target.value }))} required />
+            <textarea className="field min-h-36 resize-y" value={form.content} onChange={(event) => setForm((current) => ({ ...current, content: event.target.value }))} required={!imageFile} />
           </label>
           <label className="grid gap-2 text-sm text-slate-200/80">
             Image file

@@ -9,10 +9,10 @@ export const dynamic = "force-dynamic";
 export default async function BridgePage() {
   const session = await getAuthSession();
   if (!session?.user?.id) {
-    redirect("/login");
+    redirect("/login?from=/bridge");
   }
 
-  const initialItems = await getBridgeBoardData(session.user.id);
+  const initialItems = await getBridgeBoardData();
 
   return (
     <AppShell activePath="/bridge" title="Bridge" subtitle="Live clipboard bridge" userEmail={session.user.email}>

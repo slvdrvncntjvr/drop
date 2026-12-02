@@ -9,10 +9,10 @@ export const dynamic = "force-dynamic";
 export default async function InboxPage() {
   const session = await getAuthSession();
   if (!session?.user?.id) {
-    redirect("/login");
+    redirect("/login?from=/inbox");
   }
 
-  const initialData = await getInboxBoardData(session.user.id);
+  const initialData = await getInboxBoardData();
 
   return (
     <AppShell activePath="/inbox" title="Inbox" subtitle="Unified timeline" userEmail={session.user.email}>

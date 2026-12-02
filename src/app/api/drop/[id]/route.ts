@@ -1,64 +1,37 @@
-import { NextResponse } from "next/server";
-import { getAuthSession } from "@/auth";
-import { prisma } from "@/lib/db";
-import { deleteStoredFile } from "@/lib/storage";
+import { active, changeBoard, collectGarbage, fileView, removeDrop, available } from "@/lib/board";
+import { requireOwner, problem } from "@/lib/http";
 
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+type Context = { params: Promise<{ id: string }> };
 
+export async function PATCH(request: Request, { params }: Context) {
+  const denied = await requireOwner(request);
+  if (denied) return denied;
   const { id } = await params;
-  const body = await request.json();
-  const extendHours = Number(body.extendHours ?? 0);
-
-  if (!Number.isFinite(extendHours) || extendHours <= 0) {
-    return NextResponse.json({ error: "extendHours must be a positive number" }, { status: 400 });
-  }
-
-  const current = await prisma.dropFile.findFirst({ where: { id, userId: session.user.id } });
-  if (!current) {
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
-  }
-
-  const expiresAt = new Date(current.expiresAt.getTime() + extendHours * 60 * 60 * 1000);
-
-  const updated = await prisma.dropFile.update({
-    where: { id },
-    data: {
-      expiresAt,
-      shareLinks: {
-        updateMany: {
-          where: { revokedAt: null },
-          data: { expiresAt },
-        },
-      },
-    },
+  const body = await request.json().catch(() => null);
+  const hours = Number(body?.extendHours);
+  if (!Number.isInteger(hours) || hours < 1 || hours > 168) return problem("Choose 1 to 168 hours.");
+  return changeBoard((board) => {
+    const file = board.files.find((row) => row.id === id && active(row));
+    if (!file) return problem("File not found.", 404);
+    file.expiresAt = new Date(Date.parse(file.expiresAt) + hours * 3600_000).toISOString();
+    file.updatedAt = new Date().toISOString();
+    for (const share of board.shares) {
+      if (share.fileId === id && available(share)) share.expiresAt = file.expiresAt;
+    }
+    return Response.json({ item: fileView(board, file) });
   });
-
-  return NextResponse.json({ item: updated });
 }
 
-export async function DELETE(_: Request, { params }: { params: Promise<{ id: string }> }) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
+export async function DELETE(request: Request, { params }: Context) {
+  const denied = await requireOwner(request);
+  if (denied) return denied;
   const { id } = await params;
-  const file = await prisma.dropFile.findFirst({ where: { id, userId: session.user.id }, include: { shareLinks: true } });
-
-  if (!file) {
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
-  }
-
-  await deleteStoredFile(file.storageKey).catch(() => undefined);
-
-  await prisma.$transaction([
-    prisma.shareLink.deleteMany({ where: { dropFileId: id } }),
-    prisma.dropFile.delete({ where: { id } }),
-  ]);
-
-  return NextResponse.json({ ok: true });
+  const removed = await changeBoard((board) => {
+    if (!board.files.some((file) => file.id === id)) return false;
+    removeDrop(board, id);
+    return true;
+  });
+  if (!removed) return problem("File not found.", 404);
+  await collectGarbage([id]);
+  return Response.json({ ok: true });
 }

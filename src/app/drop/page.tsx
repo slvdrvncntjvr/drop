@@ -9,10 +9,10 @@ export const dynamic = "force-dynamic";
 export default async function DropPage() {
   const session = await getAuthSession();
   if (!session?.user?.id) {
-    redirect("/login");
+    redirect("/login?from=/drop");
   }
 
-  const initialFiles = await getDropBoardData(session.user.id);
+  const initialFiles = await getDropBoardData();
 
   return (
     <AppShell activePath="/drop" title="Drop" subtitle="Quick file transfer" userEmail={session.user.email}>

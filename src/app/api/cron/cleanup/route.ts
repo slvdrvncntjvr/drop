@@ -1,53 +1,35 @@
-import { NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
-import { deleteStoredFile } from "@/lib/storage";
-import { getRuntimeEnv } from "@/lib/env";
+import { active, available, changeBoard, collectGarbage, removeDrop } from "@/lib/board";
+import { requireOwner, problem } from "@/lib/http";
+import { secretsMatch } from "@/lib/env";
 
-async function runCleanup() {
-  const now = new Date();
-
-  const expiredFiles = await prisma.dropFile.findMany({
-    where: {
-      OR: [{ expiresAt: { lt: now } }, { revokedAt: { not: null } }],
-    },
-    take: 250,
+async function cleanup() {
+  const result = await changeBoard((board) => {
+    const expired = board.files.filter((file) => !active(file));
+    const before = board.shares.length;
+    for (const file of expired) removeDrop(board, file.id);
+    board.shares = board.shares.filter(available);
+    const garbage = Object.keys(board.garbage).filter((id) => board.garbage[id] <= Date.now());
+    return { removedFiles: expired.length, removedLinks: before - board.shares.length, garbage };
   });
+  await collectGarbage(result.garbage);
+  return Response.json({ removedFiles: result.removedFiles, removedLinks: result.removedLinks });
+}
 
-  const expiredLinks = await prisma.shareLink.findMany({
-    where: {
-      OR: [{ expiresAt: { lt: now } }, { revokedAt: { not: null } }],
-    },
-    take: 500,
-  });
-
-  for (const file of expiredFiles) {
-    await deleteStoredFile(file.storageKey).catch(() => undefined);
-  }
-
-  await prisma.$transaction([
-    prisma.shareLink.deleteMany({ where: { id: { in: expiredLinks.map((item: { id: string }) => item.id) } } }),
-    prisma.shareLink.deleteMany({ where: { dropFileId: { in: expiredFiles.map((item: { id: string }) => item.id) } } }),
-    prisma.dropFile.deleteMany({ where: { id: { in: expiredFiles.map((item: { id: string }) => item.id) } } }),
-  ]);
-
-  return {
-    removedFiles: expiredFiles.length,
-    removedLinks: expiredLinks.length,
-  };
+function cronAuthorized(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  return secret && secret.length >= 16 && !secret.startsWith("replace-with-") &&
+    (secretsMatch(request.headers.get("authorization") || "", `Bearer ${secret}`) ||
+     secretsMatch(request.headers.get("x-cron-secret") || "", secret));
 }
 
 export async function GET(request: Request) {
-  return POST(request);
+  return cronAuthorized(request) ? cleanup() : problem("Unauthorized", 401);
 }
 
 export async function POST(request: Request) {
-  const env = getRuntimeEnv();
-  const providedSecret = request.headers.get("x-cron-secret") ?? new URL(request.url).searchParams.get("secret") ?? "";
-
-  if (!env.CRON_SECRET || providedSecret !== env.CRON_SECRET) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!cronAuthorized(request)) {
+    const denied = await requireOwner(request);
+    if (denied) return denied;
   }
-
-  const result = await runCleanup();
-  return NextResponse.json(result);
+  return cleanup();
 }

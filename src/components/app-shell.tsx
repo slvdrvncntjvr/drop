@@ -36,7 +36,7 @@ export function AppShell({
                 {subtitle}
               </span>
             </div>
-            <p className="mt-2 text-sm text-slate-300/80">Signed in as {userEmail}</p>
+            <p className="mt-2 text-sm text-slate-300/80">{userEmail ? `Signed in as ${userEmail}` : "Signed in as owner"}</p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2 rounded-full border border-white/10 bg-white/5 p-1 text-sm">

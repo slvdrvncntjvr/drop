@@ -1,58 +1,37 @@
-import { NextResponse } from "next/server";
-import { getAuthSession } from "@/auth";
-import { prisma } from "@/lib/db";
-import { deleteStoredFile } from "@/lib/storage";
-import { incrementShareAccess } from "@/lib/dashboard-data";
+import { changeBoard, findShare, readBoard } from "@/lib/board";
+import { requireOwner, problem, download } from "@/lib/http";
 
-export async function GET(_: Request, { params }: { params: Promise<{ token: string }> }) {
+type Context = { params: Promise<{ token: string }> };
+
+export async function GET(request: Request, { params }: Context) {
+  const denied = await requireOwner(request);
+  if (denied) return denied;
   const { token } = await params;
-
-  const result = await incrementShareAccess(token);
-  if (!result) {
-    return NextResponse.json({ error: "Link expired or revoked" }, { status: 410 });
-  }
-
-  return NextResponse.json({
-    shareLink: {
-      token: result.shareLink.token,
-      accessCount: result.shareLink.accessCount,
-      maxAccessCount: result.shareLink.maxAccessCount,
-      expiresAt: result.shareLink.expiresAt.toISOString(),
-      exhausted: result.exhausted,
-    },
-    dropFile: {
-      id: result.shareLink.dropFile.id,
-      originalName: result.shareLink.dropFile.originalName,
-      publicUrl: result.shareLink.dropFile.publicUrl,
-      mimeType: result.shareLink.dropFile.mimeType,
-      sizeBytes: result.shareLink.dropFile.sizeBytes,
-      expiresAt: result.shareLink.dropFile.expiresAt.toISOString(),
-    },
-  });
+  const match = findShare(await readBoard(), token);
+  return match ? Response.json({ shareLink: match.share, dropFile: match.file }) : problem("Link unavailable.", 410);
 }
 
-export async function DELETE(_: Request, { params }: { params: Promise<{ token: string }> }) {
-  const session = await getAuthSession();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
+export async function POST(request: Request, { params }: Context) {
+  const denied = await requireOwner(request);
+  if (denied) return denied;
   const { token } = await params;
-  const shareLink = await prisma.shareLink.findFirst({
-    where: { token, dropFile: { userId: session.user.id } },
-    include: { dropFile: true },
+  const file = await changeBoard((board) => {
+    const match = findShare(board, token);
+    if (!match) return null;
+    match.share.accessCount++;
+    return match.file;
   });
+  return file ? download(file) : problem("Link unavailable.", 410);
+}
 
-  if (!shareLink) {
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
-  }
-
-  await deleteStoredFile(shareLink.dropFile.storageKey).catch(() => undefined);
-
-  await prisma.shareLink.update({
-    where: { token },
-    data: { revokedAt: new Date() },
+export async function DELETE(request: Request, { params }: Context) {
+  const denied = await requireOwner(request);
+  if (denied) return denied;
+  const { token } = await params;
+  return changeBoard((board) => {
+    const index = board.shares.findIndex((link) => link.token === token);
+    if (index < 0) return problem("Link not found.", 404);
+    board.shares.splice(index, 1);
+    return Response.json({ ok: true });
   });
-
-  return NextResponse.json({ ok: true });
 }

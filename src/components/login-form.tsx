@@ -4,7 +4,7 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { signIn } from "next-auth/react";
 
-export function LoginForm({ callbackUrl, ownerEmail }: { callbackUrl: string; ownerEmail: string }) {
+export function LoginForm({ callbackUrl }: { callbackUrl: string }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
@@ -16,18 +16,17 @@ export function LoginForm({ callbackUrl, ownerEmail }: { callbackUrl: string; ow
 
     startTransition(async () => {
       const result = await signIn("credentials", {
-        email: ownerEmail,
         password: accessCode,
         redirect: false,
         callbackUrl,
       });
 
       if (!result || result.error) {
-        setError("Login failed. Check your credentials or rate limit window.");
+        setError("Check your password. After repeated attempts, try again in 10 minutes.");
         return;
       }
 
-      router.push(result.url ?? callbackUrl);
+      router.replace(callbackUrl);
       router.refresh();
     });
   }
@@ -44,10 +43,11 @@ export function LoginForm({ callbackUrl, ownerEmail }: { callbackUrl: string; ow
 
       <div className="mt-8 grid gap-4">
         <label className="grid gap-2 text-sm text-slate-200/80">
-          Access code
+          Password
           <input
             className="field"
             type="password"
+            autoComplete="current-password"
             value={accessCode}
             onChange={(event) => setAccessCode(event.target.value)}
             required
